@@ -23,7 +23,7 @@ WifiManager& WifiManager::GetInstance() {
 WifiManager::WifiManager() = default;
 
 WifiManager::~WifiManager() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (station_active_ && station_) {
         station_->Stop();
     }
@@ -39,7 +39,7 @@ void WifiManager::NotifyEvent(WifiEvent event, const std::string& data) {
     // Copy callback under lock, invoke without lock to avoid deadlock
     std::function<void(WifiEvent, const std::string&)> callback;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         callback = event_callback_;
     }
     if (callback) {
@@ -48,7 +48,7 @@ void WifiManager::NotifyEvent(WifiEvent event, const std::string& data) {
 }
 
 bool WifiManager::Initialize(const WifiManagerConfig& config) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     
     if (initialized_) {
         ESP_LOGW(TAG, "Already initialized");
@@ -102,107 +102,113 @@ bool WifiManager::Initialize(const WifiManagerConfig& config) {
 }
 
 bool WifiManager::IsInitialized() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     return initialized_;
 }
 
 // ==================== Station Mode ====================
 
 void WifiManager::StartStation() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    if (!initialized_) {
-        ESP_LOGE(TAG, "Not initialized");
-        return;
-    }
-    if (station_active_) {
-        ESP_LOGW(TAG, "Station already active");
-        return;
+    bool need_notify_config_exit = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        
+        if (!initialized_) {
+            ESP_LOGE(TAG, "Not initialized");
+            return;
+        }
+        if (station_active_) {
+            ESP_LOGW(TAG, "Station already active");
+            return;
+        }
+
+        // Auto-stop config AP if active
+        if (config_mode_active_) {
+            ESP_LOGI(TAG, "Stopping config AP before starting station");
+            config_ap_->Stop();
+            config_mode_active_ = false;
+            need_notify_config_exit = true;
+        }
+
+        ESP_LOGI(TAG, "Starting station");
+
+        // Apply configuration
+        station_->SetScanIntervalRange(config_.station_scan_min_interval_seconds,
+                                       config_.station_scan_max_interval_seconds);
+
+        // Setup callbacks
+        station_->OnScanBegin([this]() {
+            NotifyEvent(WifiEvent::Scanning);
+        });
+        station_->OnConnect([this](const std::string& ssid) {
+            NotifyEvent(WifiEvent::Connecting, ssid);
+        });
+        station_->OnConnected([this](const std::string& ssid) {
+            NotifyEvent(WifiEvent::Connected, ssid);
+        });
+        station_->OnDisconnected([this](int reason) {
+            NotifyEvent(WifiEvent::Disconnected, std::to_string(reason));
+        });
+
+        station_->Start();
+        station_active_ = true;
     }
 
-    // Auto-stop config AP if active
-    if (config_mode_active_) {
-        ESP_LOGI(TAG, "Stopping config AP before starting station");
-        config_ap_->Stop();
-        config_mode_active_ = false;
-        // Notify outside lock
-        mutex_.unlock();
+    // Notify outside lock to avoid deadlock
+    if (need_notify_config_exit) {
         NotifyEvent(WifiEvent::ConfigModeExit);
-        mutex_.lock();
     }
-
-    ESP_LOGI(TAG, "Starting station");
-
-    // Apply configuration
-    station_->SetScanIntervalRange(config_.station_scan_min_interval_seconds,
-                                   config_.station_scan_max_interval_seconds);
-
-    // Setup callbacks
-    station_->OnScanBegin([this]() {
-        NotifyEvent(WifiEvent::Scanning);
-    });
-    station_->OnConnect([this](const std::string& ssid) {
-        NotifyEvent(WifiEvent::Connecting, ssid);
-    });
-    station_->OnConnected([this](const std::string& ssid) {
-        NotifyEvent(WifiEvent::Connected, ssid);
-    });
-    station_->OnDisconnected([this](int reason) {
-        NotifyEvent(WifiEvent::Disconnected, std::to_string(reason));
-    });
-
-    station_->Start();
-    station_active_ = true;
 }
 
 void WifiManager::StopStation() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    if (!station_active_) {
-        return;
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        
+        if (!station_active_) {
+            return;
+        }
+
+        ESP_LOGI(TAG, "Stopping station");
+        station_->Stop();
+        ESP_LOGI(TAG, "Station stopped");
+        station_active_ = false;
     }
 
-    ESP_LOGI(TAG, "Stopping station");
-    station_->Stop();
-    ESP_LOGI(TAG, "Station stopped");
-    station_active_ = false;
-    
-    mutex_.unlock();
+    // Notify outside lock to avoid deadlock
     NotifyEvent(WifiEvent::Disconnected);
-    mutex_.lock();
 }
 
 bool WifiManager::IsConnected() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     return station_active_ && station_ && station_->IsConnected();
 }
 
 std::string WifiManager::GetSsid() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!station_active_ || !station_) return "";
     return station_->GetSsid();
 }
 
 std::string WifiManager::GetIpAddress() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!station_active_ || !station_) return "";
     return station_->GetIpAddress();
 }
 
 int WifiManager::GetRssi() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!station_active_ || !station_ || !station_->IsConnected()) return 0;
     return station_->GetRssi();
 }
 
 int WifiManager::GetChannel() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!station_active_ || !station_ || !station_->IsConnected()) return 0;
     return station_->GetChannel();
 }
 
 std::string WifiManager::GetMacAddress() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!mac_address_.empty()) {
         return mac_address_;
     }
@@ -220,75 +226,79 @@ std::string WifiManager::GetMacAddress() const {
 // ==================== Config AP Mode ====================
 
 void WifiManager::StartConfigAp() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    if (!initialized_) {
-        ESP_LOGE(TAG, "Not initialized");
-        return;
-    }
-    if (config_mode_active_) {
-        ESP_LOGW(TAG, "Config AP already active");
-        return;
+    bool need_notify_disconnected = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        
+        if (!initialized_) {
+            ESP_LOGE(TAG, "Not initialized");
+            return;
+        }
+        if (config_mode_active_) {
+            ESP_LOGW(TAG, "Config AP already active");
+            return;
+        }
+
+        // Auto-stop station if active
+        if (station_active_) {
+            ESP_LOGI(TAG, "Stopping station before starting config AP");
+            station_->Stop();
+            station_active_ = false;
+            need_notify_disconnected = true;
+        }
+
+        ESP_LOGI(TAG, "Starting config AP");
+
+        config_ap_->SetSsidPrefix(config_.ssid_prefix);
+        config_ap_->SetLanguage(config_.language);
+        
+        // Web handler calls this when user submits config
+        config_ap_->OnExitRequested([this]() {
+            ESP_LOGI(TAG, "Config exit requested from web");
+            StopConfigAp();
+        });
+        
+        config_ap_->Start();
+        config_mode_active_ = true;
     }
 
-    // Auto-stop station if active
-    if (station_active_) {
-        ESP_LOGI(TAG, "Stopping station before starting config AP");
-        station_->Stop();
-        station_active_ = false;
-        mutex_.unlock();
+    // Notify outside lock to avoid deadlock
+    if (need_notify_disconnected) {
         NotifyEvent(WifiEvent::Disconnected);
-        mutex_.lock();
     }
-
-    ESP_LOGI(TAG, "Starting config AP");
-
-    config_ap_->SetSsidPrefix(config_.ssid_prefix);
-    config_ap_->SetLanguage(config_.language);
-    
-    // Web handler calls this when user submits config
-    config_ap_->OnExitRequested([this]() {
-        ESP_LOGI(TAG, "Config exit requested from web");
-        StopConfigAp();
-    });
-    
-    config_ap_->Start();
-    config_mode_active_ = true;
-
-    mutex_.unlock();
     NotifyEvent(WifiEvent::ConfigModeEnter);
-    mutex_.lock();
 }
 
 void WifiManager::StopConfigAp() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    if (!config_mode_active_) {
-        return;
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        
+        if (!config_mode_active_) {
+            return;
+        }
+
+        ESP_LOGI(TAG, "Stopping config AP");
+        config_ap_->Stop();
+        config_mode_active_ = false;
     }
 
-    ESP_LOGI(TAG, "Stopping config AP");
-    config_ap_->Stop();
-    config_mode_active_ = false;
-
-    mutex_.unlock();
+    // Notify outside lock to avoid deadlock
     NotifyEvent(WifiEvent::ConfigModeExit);
-    mutex_.lock();
 }
 
 bool WifiManager::IsConfigMode() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     return config_mode_active_;
 }
 
 std::string WifiManager::GetApSsid() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!config_mode_active_ || !config_ap_) return "";
     return config_ap_->GetSsid();
 }
 
 std::string WifiManager::GetApWebUrl() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!config_mode_active_ || !config_ap_) return "";
     return config_ap_->GetWebServerUrl();
 }
@@ -296,7 +306,7 @@ std::string WifiManager::GetApWebUrl() const {
 // ==================== Power ====================
 
 void WifiManager::SetPowerSaveLevel(WifiPowerSaveLevel level) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!station_active_ || !station_) {
         return;
     }
@@ -306,6 +316,6 @@ void WifiManager::SetPowerSaveLevel(WifiPowerSaveLevel level) {
 // ==================== Event ====================
 
 void WifiManager::SetEventCallback(std::function<void(WifiEvent, const std::string&)> callback) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     event_callback_ = std::move(callback);
 }

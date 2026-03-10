@@ -108,7 +108,7 @@ private:
     std::unique_ptr<WifiStation> station_;
     std::unique_ptr<WifiConfigurationAp> config_ap_;
 
-    mutable std::mutex mutex_;
+    mutable std::recursive_mutex mutex_;
     bool initialized_ = false;
     bool station_active_ = false;
     bool config_mode_active_ = false;
